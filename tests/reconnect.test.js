@@ -45,7 +45,11 @@ test('reconnector retries an attempt that hangs', async t => {
 test('reconnector gives up once after the window passes', async t => {
     const { reconnector, calls } = await setup(t);
     reconnector.lost();
-    for (let second = 0; second < 90; second += 1) {
+    for (let second = 0; second < 290; second += 1) {
+        t.mock.timers.tick(1000);
+    }
+    assert.equal(calls.giveUp, 0);
+    for (let second = 0; second < 40; second += 1) {
         t.mock.timers.tick(1000);
     }
     assert.equal(calls.giveUp, 1);

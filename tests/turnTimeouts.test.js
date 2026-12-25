@@ -191,3 +191,18 @@ test('nothing is played while everyone is disconnected', t => {
 
     assert.equal(game.round.lastBid, null);
 });
+
+test('a seat is held for 5 minutes during a game and 1 minute in the lobby', t => {
+    const { manager, game, sockets, player, drop, tick } = setup(t);
+    drop('Cat');
+    tick(5 * 60000 - 1);
+    assert.ok(player('Cat'));
+    tick(1);
+    assert.equal(player('Cat'), undefined);
+
+    manager.handleEndGame(sockets.Ann);
+    drop('Bob');
+    tick(60000);
+    assert.equal(player('Bob'), undefined);
+    assert.equal(game.players.length, 1);
+});

@@ -4,7 +4,7 @@
 const FIRST_DELAY_MS = 500;
 const MAX_DELAY_MS = 5000;
 const ATTEMPT_TIMEOUT_MS = 8000;
-const WINDOW_MS = 60000; // the server holds a seat this long (RECONNECT_GRACE_MS)
+const WINDOW_MS = 5 * 60000; // the longest the server holds a seat; if it is gone sooner, the server says so
 
 export function createReconnector({ connect, giveUp }) {
     let active = false;

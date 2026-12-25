@@ -59,6 +59,11 @@ function createShortRoomCode(length = 4) {
     return code;
 }
 
+// Seats are held longer during a game, because the computer plays an absent player's turns.
+// In the lobby a long hold would only leave an empty seat behind.
+const LOBBY_SEAT_HOLD_MS = 60 * 1000;
+const GAME_SEAT_HOLD_MS = 5 * 60 * 1000;
+
 // The client must not auto-reconnect on this code, or two tabs would keep kicking each other.
 const SEAT_TAKEN_OVER_CLOSE_CODE = 4001;
 
@@ -72,7 +77,7 @@ class GameManager {
         this.matchSessions = new Map();
         this.completedMatchRooms = new Set();
         this.pendingReconnectByToken = new Map();
-        this.reconnectGraceMs = Number(options.reconnectGraceMs) > 0 ? Number(options.reconnectGraceMs) : 60000;
+        this.reconnectGraceMs = Number(options.reconnectGraceMs) > 0 ? Number(options.reconnectGraceMs) : null;
         this.send = options.send;
         this.authService = options.authService || null;
         this.telemetryStore = options.telemetryStore || null;
@@ -189,7 +194,7 @@ class GameManager {
             playerId: player.id,
             authType: player.authType,
             reconnectToken: normalizedToken,
-            reconnectGraceMs: this.reconnectGraceMs,
+            reconnectGraceMs: this.getSeatHoldMs(game),
             recovered: true
         });
 
@@ -245,7 +250,13 @@ class GameManager {
         this.broadcastState(game);
     }
 
+    getSeatHoldMs(game) {
+        return this.reconnectGraceMs
+            ?? (game.round.phase === 'bidding' ? GAME_SEAT_HOLD_MS : LOBBY_SEAT_HOLD_MS);
+    }
+
     holdSeatForReconnect(game, player, roomId) {
+        const holdMs = this.getSeatHoldMs(game);
         const token = this.ensureReconnectToken(player);
         this.clearPendingReconnectToken(token);
 
@@ -255,7 +266,7 @@ class GameManager {
 
         const timeoutHandle = setTimeout(() => {
             this.expireDisconnectedPlayer(token);
-        }, this.reconnectGraceMs);
+        }, holdMs);
 
         this.pendingReconnectByToken.set(token, {
             roomId,
@@ -263,10 +274,10 @@ class GameManager {
             timeoutHandle
         });
 
-        game.addLog(`${player.name} disconnected. Holding seat for ${Math.ceil(this.reconnectGraceMs / 1000)}s.`);
+        game.addLog(`${player.name} disconnected. Holding seat for ${Math.ceil(holdMs / 1000)}s.`);
         this.appendMatchAction(game, 'disconnect', player, {
             roomId,
-            graceMs: this.reconnectGraceMs
+            graceMs: holdMs
         });
     }
 
@@ -546,7 +557,7 @@ class GameManager {
             playerId: player.id,
             authType: player.authType,
             reconnectToken,
-            reconnectGraceMs: this.reconnectGraceMs
+            reconnectGraceMs: this.getSeatHoldMs(game)
         });
         this.send(ws, {
             type: 'chat_history',
@@ -859,7 +870,7 @@ class GameManager {
             playerId: player.id,
             authType: player.authType,
             reconnectToken: playerReconnectToken,
-            reconnectGraceMs: this.reconnectGraceMs
+            reconnectGraceMs: this.getSeatHoldMs(game)
         });
 
         this.send(ws, {
