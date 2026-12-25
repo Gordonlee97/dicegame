@@ -169,7 +169,9 @@ async function startServer() {
             delayMinMs: Number(process.env.BOT_DELAY_MIN_MS) || undefined,
             delayMaxMs: Number(process.env.BOT_DELAY_MAX_MS) || undefined,
             fastForwardDelayMs: Number(process.env.BOT_FAST_FORWARD_MS) || undefined,
-            revealWaitCapMs: Number(process.env.BOT_REVEAL_WAIT_CAP_MS) || undefined
+            revealWaitCapMs: Number(process.env.BOT_REVEAL_WAIT_CAP_MS) || undefined,
+            turnTimerMs: Number(process.env.TURN_TIMER_MS) || undefined,
+            awayTurnMs: Number(process.env.AWAY_TURN_MS) || undefined
         }
     });
 

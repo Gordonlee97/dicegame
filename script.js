@@ -134,6 +134,7 @@ const state = {
     previousBidKey: '',
     previousTurnPlayerId: null,
     pendingConfirmAction: null,
+    pendingConfirmTurnKey: '',
     lastSeenWinnerPlayerId: null,
     pendingVictoryWinner: null,
     pendingRoundToastMessage: null,
@@ -145,8 +146,8 @@ const state = {
     chatUnreadCount: 0,
     chatOpen: false,
     playerColorByKey: {},
-    turnTimerKey: '',
-    turnTimerStartedAt: 0,
+    turnEndsAt: 0, // 0 = no turn timer running
+    turnTimerMs: 0,
     turnTimerHasAlerted: false,
     ui: {
         soundEnabled: true,
@@ -160,7 +161,7 @@ const state = {
 const playerNameColorPalette = ['#4da3ff', '#e11d48', '#16a34a', '#a855f7', '#ea580c', '#a16207'];
 const maxActionLogEntries = 120;
 const maxChatMessages = 150;
-const turnTimerDurationMs = 30000;
+const turnTimerWarningMs = 5000;
 const turnTimerTickMs = 120;
 const seatTakenOverCloseCode = 4001; // sent by the server when this seat is opened elsewhere
 const connectionProbeMs = 4000;
@@ -563,49 +564,32 @@ function playTurnAlertCue() {
     setTimeout(() => playTone(1040, 160, 0.10, 'sine'), 150);
 }
 
-function playTurnTimeoutCue() {
+function playTurnEndingCue() {
     playTone(360, 140, 0.21, 'square');
     setTimeout(() => playTone(300, 160, 0.21, 'square'), 140);
     setTimeout(() => playTone(420, 180, 0.18, 'triangle'), 300);
 }
 
-function getCurrentTurnTimerKey() {
-    if (state.phase !== 'bidding' || !state.currentTurnPlayerId) {
-        return '';
-    }
-
-    return `${state.roundNumber}:${state.currentTurnPlayerId}`;
-}
-
-function syncTurnTimerState() {
-    const nextKey = getCurrentTurnTimerKey();
-    if (nextKey === state.turnTimerKey) {
-        return;
-    }
-
-    state.turnTimerKey = nextKey;
-    state.turnTimerStartedAt = nextKey ? Date.now() : 0;
-    state.turnTimerHasAlerted = false;
-}
-
 function updatePlayerTurnTimer() {
-    if (!state.ui.turnTimerEnabled) {
+    if (!state.turnEndsAt) {
         return;
     }
 
+    const remainingMs = Math.max(0, state.turnEndsAt - Date.now());
     const activeTimer = playersList ? playersList.querySelector('.player-turn-timer.active') : null;
-    if (!activeTimer || !state.turnTimerStartedAt) {
-        return;
+    if (activeTimer) {
+        const angle = Math.max(0, 1 - remainingMs / state.turnTimerMs) * 360;
+        activeTimer.style.setProperty('--timer-angle', `${angle}deg`);
     }
 
-    const elapsedMs = Math.max(0, Date.now() - state.turnTimerStartedAt);
-    const clampedElapsedMs = Math.min(turnTimerDurationMs, elapsedMs);
-    const angle = (clampedElapsedMs / turnTimerDurationMs) * 360;
-    activeTimer.style.setProperty('--timer-angle', `${angle}deg`);
-
-    if (elapsedMs >= turnTimerDurationMs && !state.turnTimerHasAlerted) {
+    // Warn while there is still time to act; at zero the computer plays the turn.
+    if (remainingMs > turnTimerWarningMs) {
+        state.turnTimerHasAlerted = false;
+    } else if (!state.turnTimerHasAlerted) {
         state.turnTimerHasAlerted = true;
-        playTurnTimeoutCue();
+        if (getCanAct()) {
+            playTurnEndingCue();
+        }
     }
 }
 
@@ -1326,7 +1310,7 @@ function renderPlayers() {
 
                 const timer = document.createElement('span');
                 timer.className = 'player-turn-timer';
-                const isTurnTimerActive = state.ui.turnTimerEnabled && isTurn && state.phase === 'bidding' && !isEliminated && !isSpectator;
+                const isTurnTimerActive = isTurn && state.turnEndsAt > 0;
                 timer.classList.toggle('active', isTurnTimerActive);
                 if (playerColor) {
                     timer.style.setProperty('--timer-elapsed', toTranslucentColor(playerColor, 0.9));
@@ -2259,8 +2243,15 @@ function openDudoRevealModal(resolution) {
     resolutionModal.classList.remove('hidden');
 }
 
-function openConfirmModal(message, onAccept) {
+// Tells one turn from another, including a turn that comes back with a different bid.
+function getTurnKey() {
+    return `${state.roundNumber}:${state.currentTurnPlayerId}:${state.lastBid?.quantity}:${state.lastBid?.face}`;
+}
+
+// With a turnKey, the dialog closes by itself once that turn is over.
+function openConfirmModal(message, onAccept, turnKey = '') {
     state.pendingConfirmAction = onAccept;
+    state.pendingConfirmTurnKey = turnKey;
     confirmMessage.textContent = message;
     confirmModal.classList.remove('hidden');
 }
@@ -2268,6 +2259,7 @@ function openConfirmModal(message, onAccept) {
 function closeConfirmModal() {
     confirmModal.classList.add('hidden');
     state.pendingConfirmAction = null;
+    state.pendingConfirmTurnKey = '';
 }
 
 function updateActionAvailability() {
@@ -2477,6 +2469,9 @@ function applyStateUpdate(payload) {
     state.palificoRound = Boolean(payload.palificoRound);
     state.palificoFace = payload.palificoFace || null;
     state.lastBid = payload.lastBid || null;
+    if (state.pendingConfirmTurnKey && state.pendingConfirmTurnKey !== getTurnKey()) {
+        closeConfirmModal();
+    }
     const incomingYourDice = Array.isArray(payload.yourDice) ? payload.yourDice : [];
     const shouldHoldDiceUpdate = incomingIsNewResolution
         || state.deferDiceRollUntilResolutionClose
@@ -2500,19 +2495,14 @@ function applyStateUpdate(payload) {
     if (state.ui.turnTimerEnabled !== previousTurnTimerEnabled) {
         const actorPrefix = timerChangedByName ? `${timerChangedByName} turned ` : '';
         if (state.ui.turnTimerEnabled) {
-            state.turnTimerKey = getCurrentTurnTimerKey();
-            state.turnTimerStartedAt = state.turnTimerKey ? Date.now() : 0;
-            state.turnTimerHasAlerted = false;
             showEventToast(`${actorPrefix}turn timer is ON!`, 'round', { holdMs: 1800, exitMs: 620 });
         } else {
-            state.turnTimerKey = '';
-            state.turnTimerStartedAt = 0;
-            state.turnTimerHasAlerted = false;
             showEventToast(`${actorPrefix}turn timer is OFF.`, 'round', { holdMs: 1500, exitMs: 560 });
         }
     }
 
-    syncTurnTimerState();
+    state.turnTimerMs = Number(payload.turnTimerMs) || 0;
+    state.turnEndsAt = Number.isFinite(payload.turnRemainingMs) ? Date.now() + payload.turnRemainingMs : 0;
 
     if (previousPhase === 'game_over' && state.phase !== 'game_over') {
         state.lastSeenResolutionKey = null;
@@ -2524,9 +2514,6 @@ function applyStateUpdate(payload) {
         state.pendingYourDice = null;
         state.deferDiceRollUntilResolutionClose = false;
         state.rematchRequested = false;
-        state.turnTimerKey = '';
-        state.turnTimerStartedAt = 0;
-        state.turnTimerHasAlerted = false;
         closeVictoryModal();
     }
 
@@ -2921,9 +2908,7 @@ function endSession(reason, message = '') {
     state.deferDiceRollUntilResolutionClose = false;
     state.pendingYourDice = null;
     state.rematchRequested = false;
-    state.turnTimerKey = '';
-    state.turnTimerStartedAt = 0;
-    state.turnTimerHasAlerted = false;
+    state.turnEndsAt = 0;
     state.chatMessages = [];
     state.chatUnreadCount = 0;
     state.chatOpen = false;
@@ -3028,7 +3013,7 @@ function callCalza() {
         haptic('critical');
         state.socket.send(JSON.stringify({ type: 'calza' }));
         playTone(410, 100, 0.017);
-    });
+    }, getTurnKey());
 }
 
 function requestRematch() {

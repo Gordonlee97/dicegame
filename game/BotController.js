@@ -5,7 +5,9 @@ const DEFAULTS = {
     delayMinMs: 1200,
     delayMaxMs: 3000,
     fastForwardDelayMs: 500,
-    revealWaitCapMs: 15000
+    revealWaitCapMs: 15000,
+    turnTimerMs: 30000,
+    awayTurnMs: 10000
 };
 
 function nonNegative(value, fallback) {
@@ -17,31 +19,31 @@ function isConnectedHuman(player) {
     return !player.isBot && !player.isDisconnected;
 }
 
-// Schedules computer-player turns. At most one action timer per room; every
-// fire re-checks that the turn it was scheduled for is still the current one.
+// Schedules every turn the computer plays: computer players, players whose turn timer ran
+// out, and disconnected players. At most one action timer per room; every fire re-checks
+// that the turn it was scheduled for is still the current one.
 //
 // Per-room entry:
-//   actionTimer / actionSnapshot - the pending bot action and the state it was scheduled for
+//   actionTimer / actionDueAt    - the pending move and when it happens
+//   turn                         - the turn being waited on; its due times are set once, so
+//                                  later broadcasts, drops and reconnects cannot extend them
 //   lastResolution               - the last resolution object seen, to detect new reveals
 //   reveal                       - { eventId, pending:Set<playerId>, capTimer } while humans watch a reveal
 class BotController {
-    constructor({ manager, delayMinMs, delayMaxMs, fastForwardDelayMs, revealWaitCapMs, random } = {}) {
+    constructor({ manager, delayMinMs, delayMaxMs, fastForwardDelayMs, revealWaitCapMs, turnTimerMs, awayTurnMs, random } = {}) {
         this.manager = manager;
         this.delayMinMs = nonNegative(delayMinMs, DEFAULTS.delayMinMs);
         this.delayMaxMs = Math.max(this.delayMinMs, nonNegative(delayMaxMs, DEFAULTS.delayMaxMs));
         this.fastForwardDelayMs = nonNegative(fastForwardDelayMs, DEFAULTS.fastForwardDelayMs);
         this.revealWaitCapMs = nonNegative(revealWaitCapMs, DEFAULTS.revealWaitCapMs);
+        this.turnTimerMs = nonNegative(turnTimerMs, DEFAULTS.turnTimerMs);
+        this.awayTurnMs = nonNegative(awayTurnMs, DEFAULTS.awayTurnMs);
         this.random = typeof random === 'function' ? random : Math.random;
         this.rooms = new Map();
     }
 
     onStateChanged(game) {
         if (!this.isLiveGame(game)) {
-            return;
-        }
-
-        if (!game.players.some(player => player.isBot)) {
-            this.cancelRoom(game.roomId);
             return;
         }
 
@@ -66,6 +68,15 @@ class BotController {
         }
     }
 
+    // Time left on the visible turn timer, or null when no timer is running.
+    turnRemainingMs(game) {
+        const entry = this.rooms.get(game.roomId);
+        if (!entry || !entry.actionTimer || entry.turn.timerDueAt === null) {
+            return null;
+        }
+        return Math.max(0, entry.actionDueAt - Date.now());
+    }
+
     cancelRoom(roomId) {
         const entry = this.rooms.get(roomId);
         if (!entry) {
@@ -87,7 +98,8 @@ class BotController {
         if (!this.rooms.has(roomId)) {
             this.rooms.set(roomId, {
                 actionTimer: null,
-                actionSnapshot: null,
+                actionDueAt: null,
+                turn: null,
                 lastResolution: null,
                 reveal: null
             });
@@ -149,121 +161,151 @@ class BotController {
         this.clearReveal(entry);
         const game = this.manager.games.get(roomId);
         if (game) {
-            this.evaluate(game, entry);
+            // Broadcasting re-evaluates the room and tells clients their turn timer has started.
+            this.manager.broadcastState(game);
         }
     }
 
-    // The bot whose turn it is, if a bot should act now; otherwise null.
-    botToAct(game, entry) {
+    // The player whose turn is running, or null while play is paused.
+    playerOnTurn(game, entry) {
         if (game.round.phase !== 'bidding') {
             return null;
         }
 
         const turnPlayer = game.getCurrentTurnPlayer();
-        if (!turnPlayer || !turnPlayer.isBot) {
-            return null;
+        if (!turnPlayer || this.isFastForward(game)) {
+            return turnPlayer || null;
         }
 
-        if (this.isFastForward(game)) {
-            return turnPlayer;
-        }
-
-        if (entry.reveal || !game.players.some(isConnectedHuman)) {
-            return null;
-        }
-
-        return turnPlayer;
+        return entry.reveal || !game.players.some(isConnectedHuman) ? null : turnPlayer;
     }
 
     evaluate(game, entry) {
-        const bot = this.botToAct(game, entry);
-        if (!bot) {
+        const player = this.playerOnTurn(game, entry);
+        if (!player) {
             this.clearAction(entry);
             return;
         }
 
-        const snapshot = {
-            game,
-            botId: bot.id,
-            roundNumber: game.round.roundNumber,
-            lastBid: game.round.lastBid
-        };
+        if (!this.isCurrentTurn(entry.turn, game)) {
+            this.clearAction(entry);
+            entry.turn = {
+                game,
+                playerId: player.id,
+                roundNumber: game.round.roundNumber,
+                lastBid: game.round.lastBid,
+                startedAt: Date.now(),
+                moveDueAt: null,
+                timerDueAt: null,
+                retryAt: null
+            };
+        }
 
-        if (entry.actionTimer && this.snapshotMatches(entry.actionSnapshot, game)) {
+        const dueAt = this.getDueAt(game, entry.turn, player);
+        if (entry.actionTimer && entry.actionDueAt === dueAt) {
             return;
         }
 
-        this.clearAction(entry);
-        this.schedule(game, entry, snapshot);
+        this.clearTimer(entry);
+        if (dueAt !== null) {
+            const { turn } = entry;
+            entry.actionDueAt = dueAt;
+            entry.actionTimer = setTimeout(() => this.fire(game.roomId, turn), Math.max(0, dueAt - Date.now()));
+            entry.actionTimer.unref?.();
+        }
     }
 
-    schedule(game, entry, snapshot) {
-        const delay = this.isFastForward(game)
+    // When the computer should play this turn, or null if it should not.
+    getDueAt(game, turn, player) {
+        const timerOn = !player.isBot && this.manager.getRoomUiSettings(game.roomId).turnTimerEnabled;
+        turn.timerDueAt = timerOn ? turn.timerDueAt ?? Date.now() + this.turnTimerMs : null;
+
+        if (turn.retryAt !== null) {
+            return turn.retryAt;
+        }
+        if (isConnectedHuman(player)) {
+            return turn.timerDueAt;
+        }
+
+        turn.moveDueAt ??= turn.startedAt + this.moveDelay(game);
+        if (player.isBot) {
+            return turn.moveDueAt;
+        }
+
+        // Wait for a short drop to recover, but do not wait again on every later turn.
+        const awayDueAt = Math.max(turn.moveDueAt, player.disconnectedAt + this.awayTurnMs);
+        return Math.min(awayDueAt, turn.timerDueAt ?? Infinity);
+    }
+
+    moveDelay(game) {
+        return this.isFastForward(game)
             ? this.fastForwardDelayMs
             : this.delayMinMs + this.random() * (this.delayMaxMs - this.delayMinMs);
-
-        entry.actionSnapshot = snapshot;
-        entry.actionTimer = setTimeout(() => this.fire(game.roomId, snapshot), delay);
-        entry.actionTimer.unref?.();
     }
 
-    snapshotMatches(snapshot, game) {
-        if (!snapshot || snapshot.game !== game) {
+    isCurrentTurn(turn, game) {
+        if (!turn || turn.game !== game) {
             return false;
         }
 
         const turnPlayer = game.getCurrentTurnPlayer();
         return Boolean(turnPlayer)
-            && turnPlayer.id === snapshot.botId
-            && game.round.roundNumber === snapshot.roundNumber
-            && game.round.lastBid === snapshot.lastBid;
+            && turnPlayer.id === turn.playerId
+            && game.round.roundNumber === turn.roundNumber
+            && game.round.lastBid === turn.lastBid;
     }
 
-    fire(roomId, snapshot) {
+    fire(roomId, turn) {
         const entry = this.rooms.get(roomId);
-        if (!entry || entry.actionSnapshot !== snapshot) {
+        if (!entry || entry.turn !== turn) {
             return;
         }
 
-        entry.actionTimer = null;
-        entry.actionSnapshot = null;
+        this.clearTimer(entry);
 
-        const game = snapshot.game;
-        if (!this.isLiveGame(game) || !this.snapshotMatches(snapshot, game)) {
+        const game = turn.game;
+        if (!this.isLiveGame(game) || !this.isCurrentTurn(turn, game)) {
             return;
         }
 
-        const bot = this.botToAct(game, entry);
-        if (!bot || bot.id !== snapshot.botId) {
+        const player = this.playerOnTurn(game, entry);
+        if (!player) {
             return;
+        }
+
+        const isRetry = turn.retryAt !== null;
+        if (!player.isBot && !isRetry) {
+            const reason = player.isDisconnected ? 'is disconnected' : 'ran out of time';
+            game.addLog(`${player.name} ${reason}. The computer played this turn.`);
         }
 
         // Never stall the game. If the chosen move fails (rejected or thrown) and the
         // turn is untouched, play the always-legal fallback. If even that leaves the
         // turn untouched, retry the whole turn once more after a delay, then give up
         // until the next state change re-evaluates the room.
-        if (this.attempt(roomId, () => this.applyDecision(game, bot))
-            || !this.snapshotMatches(snapshot, game)) {
+        if (this.attempt(roomId, () => this.applyDecision(game, player))
+            || !this.isCurrentTurn(turn, game)) {
             return;
         }
 
-        if (this.attempt(roomId, () => this.applyFallback(game, bot))
+        if (this.attempt(roomId, () => this.applyFallback(game, player))
             || !this.isLiveGame(game)
-            || !this.snapshotMatches(snapshot, game)) {
+            || !this.isCurrentTurn(turn, game)) {
             return;
         }
 
-        const current = this.rooms.get(roomId);
-        if (!current || current.actionTimer) {
+        if (this.rooms.get(roomId) !== entry || entry.actionTimer) {
             return;
         }
 
-        if (snapshot.isRetry) {
-            console.error(`Computer player ${bot.id} could not act in room ${roomId}; waiting for the next state change.`);
+        if (isRetry) {
+            console.error(`The computer could not play for ${player.id} in room ${roomId}; waiting for the next state change.`);
+            entry.turn = null;
             return;
         }
 
-        this.schedule(game, current, { ...snapshot, isRetry: true });
+        turn.retryAt = Date.now() + this.delayMaxMs;
+        this.evaluate(game, entry);
     }
 
     // Runs one apply* call. True only if it succeeded; a rejection or a throw is logged.
@@ -280,11 +322,11 @@ class BotController {
         return false;
     }
 
-    applyDecision(game, bot) {
+    applyDecision(game, player) {
         const round = game.round;
         const decision = decideBotAction({
-            ownDice: [...bot.currentDice],
-            totalDice: game.players.reduce((sum, player) => sum + (Number(player.diceCount) || 0), 0),
+            ownDice: [...player.currentDice],
+            totalDice: game.players.reduce((sum, { diceCount }) => sum + (Number(diceCount) || 0), 0),
             lastBid: round.lastBid,
             palificoRound: round.palificoRound,
             palificoFace: round.palificoFace,
@@ -292,28 +334,31 @@ class BotController {
         }, this.random);
 
         if (decision.action === 'bid') {
-            return this.manager.applyBid(game, bot, new Bid(decision.quantity, decision.face, bot.id));
+            return this.manager.applyBid(game, player, new Bid(decision.quantity, decision.face, player.id));
         }
         if (decision.action === 'calza') {
-            return this.manager.applyCalza(game, bot);
+            return this.manager.applyCalza(game, player);
         }
-        return this.manager.applyDudo(game, bot);
+        return this.manager.applyDudo(game, player);
     }
 
     // Dudo is always legal on our turn once there is a bid, and 1 x 2 is a legal
     // opening bid in every round type.
-    applyFallback(game, bot) {
+    applyFallback(game, player) {
         return game.round.lastBid
-            ? this.manager.applyDudo(game, bot)
-            : this.manager.applyBid(game, bot, new Bid(1, 2, bot.id));
+            ? this.manager.applyDudo(game, player)
+            : this.manager.applyBid(game, player, new Bid(1, 2, player.id));
+    }
+
+    clearTimer(entry) {
+        clearTimeout(entry.actionTimer);
+        entry.actionTimer = null;
+        entry.actionDueAt = null;
     }
 
     clearAction(entry) {
-        if (entry.actionTimer) {
-            clearTimeout(entry.actionTimer);
-        }
-        entry.actionTimer = null;
-        entry.actionSnapshot = null;
+        this.clearTimer(entry);
+        entry.turn = null;
     }
 
     clearReveal(entry) {

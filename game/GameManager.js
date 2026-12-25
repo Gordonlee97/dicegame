@@ -474,7 +474,9 @@ class GameManager {
         return {
             ...state,
             turnTimerEnabled: Boolean(uiSettings.turnTimerEnabled),
-            turnTimerChangedByName: uiSettings.turnTimerChangedByName || ''
+            turnTimerChangedByName: uiSettings.turnTimerChangedByName || '',
+            turnTimerMs: this.botController.turnTimerMs,
+            turnRemainingMs: this.botController.turnRemainingMs(game)
         };
     }
 
@@ -666,11 +668,12 @@ class GameManager {
     }
 
     broadcastState(game) {
+        // First, so the payload carries the turn timer this change started.
+        this.botController.onStateChanged(game);
+
         for (const player of game.players) {
             this.send(player.ws, this.buildStateForClient(game, player));
         }
-
-        this.botController.onStateChanged(game);
     }
 
     getRoomChatHistory(roomId) {
