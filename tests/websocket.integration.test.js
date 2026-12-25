@@ -69,6 +69,7 @@ async function startServer() {
             CHAT_RATE_WINDOW_MS: '2000',
             CHAT_MUTE_MS: '1500',
             CHAT_DUPLICATE_WINDOW_MS: '2000',
+            HEARTBEAT_INTERVAL_MS: '200',
             BOT_DELAY_MIN_MS: '5',
             BOT_DELAY_MAX_MS: '10',
             BOT_REVEAL_WAIT_CAP_MS: '50',
@@ -680,4 +681,44 @@ test('one human vs two bots plays to game over', async () => {
     } finally {
         await client.close();
     }
+});
+
+test('ping message gets a pong reply before joining a room', async () => {
+    const client = createClient(server.wsUrl);
+    try {
+        await new Promise(resolve => client.ws.once('open', resolve));
+        client.send({ type: 'ping' });
+        await client.waitFor(message => message.type === 'pong');
+    } finally {
+        await client.close();
+    }
+});
+
+test('a client that stops answering heartbeats is dropped and its seat is held', async () => {
+    const roomId = `ws-heartbeat-${Date.now()}`;
+    const alice = await connectAndJoin(server.wsUrl, 'Alice', roomId);
+    const bob = await connectAndJoin(server.wsUrl, 'Bob', roomId);
+    try {
+        // Stop reading, as a phone that lost its network would: no pong, no close frame.
+        alice.client.ws._socket.pause();
+
+        await bob.client.waitFor(message => message.type === 'state'
+            && message.players.some(player => player.id === alice.playerId && player.isDisconnected === true));
+        assert.equal(bob.client.ws.readyState, WebSocket.OPEN);
+    } finally {
+        alice.client.ws.terminate();
+        await bob.client.close();
+    }
+});
+
+test('a malformed frame does not take the server down', async () => {
+    const client = createClient(server.wsUrl);
+    client.ws.on('error', () => {});
+    await new Promise(resolve => client.ws.once('open', resolve));
+    const closed = new Promise(resolve => client.ws.once('close', resolve));
+    client.ws._socket.write(Buffer.from([0xff, 0xff, 0xff, 0xff]));
+    await closed;
+
+    const response = await fetch(`${server.baseUrl}/health`);
+    assert.equal(response.ok, true);
 });

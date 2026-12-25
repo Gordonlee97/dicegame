@@ -169,7 +169,9 @@ async function startServer() {
             delayMinMs: Number(process.env.BOT_DELAY_MIN_MS) || undefined,
             delayMaxMs: Number(process.env.BOT_DELAY_MAX_MS) || undefined,
             fastForwardDelayMs: Number(process.env.BOT_FAST_FORWARD_MS) || undefined,
-            revealWaitCapMs: Number(process.env.BOT_REVEAL_WAIT_CAP_MS) || undefined
+            revealWaitCapMs: Number(process.env.BOT_REVEAL_WAIT_CAP_MS) || undefined,
+            turnTimerMs: Number(process.env.TURN_TIMER_MS) || undefined,
+            awayTurnMs: Number(process.env.AWAY_TURN_MS) || undefined
         }
     });
 
@@ -308,10 +310,37 @@ async function startServer() {
 
     const webSocketServer = new WebSocketServer({ server, path: '/ws' });
 
+    // ping/pong liveness check from the ws docs: a socket that misses a whole interval is dead.
+    const heartbeatIntervalMs = Number(process.env.HEARTBEAT_INTERVAL_MS) || 30000;
+    setInterval(() => {
+        for (const ws of webSocketServer.clients) {
+            if (!ws.isAlive) {
+                ws.terminate();
+                continue;
+            }
+            ws.isAlive = false;
+            ws.ping();
+        }
+    }, heartbeatIntervalMs).unref();
+
     webSocketServer.on('connection', ws => {
+        ws.isAlive = true;
+        ws.on('pong', () => {
+            ws.isAlive = true;
+        });
+        // Without a listener, one malformed frame would crash the process. 'close' follows.
+        ws.on('error', error => {
+            console.warn('WebSocket error:', error.message);
+        });
+
         ws.on('message', rawData => {
             try {
                 const data = JSON.parse(String(rawData));
+
+                if (data.type === 'ping') {
+                    send(ws, { type: 'pong' });
+                    return;
+                }
 
                 if (data.type === 'join') {
                     gameManager.join(ws, data);

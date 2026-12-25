@@ -59,6 +59,14 @@ function createShortRoomCode(length = 4) {
     return code;
 }
 
+// Seats are held longer during a game, because the computer plays an absent player's turns.
+// In the lobby a long hold would only leave an empty seat behind.
+const LOBBY_SEAT_HOLD_MS = 60 * 1000;
+const GAME_SEAT_HOLD_MS = 5 * 60 * 1000;
+
+// The client must not auto-reconnect on this code, or two tabs would keep kicking each other.
+const SEAT_TAKEN_OVER_CLOSE_CODE = 4001;
+
 class GameManager {
     constructor(options) {
         this.games = new Map();
@@ -69,7 +77,7 @@ class GameManager {
         this.matchSessions = new Map();
         this.completedMatchRooms = new Set();
         this.pendingReconnectByToken = new Map();
-        this.reconnectGraceMs = Number(options.reconnectGraceMs) > 0 ? Number(options.reconnectGraceMs) : 60000;
+        this.reconnectGraceMs = Number(options.reconnectGraceMs) > 0 ? Number(options.reconnectGraceMs) : null;
         this.send = options.send;
         this.authService = options.authService || null;
         this.telemetryStore = options.telemetryStore || null;
@@ -141,52 +149,41 @@ class GameManager {
         }
     }
 
-    maybeRestoreDisconnectedPlayer(ws, roomId, reconnectToken, identity) {
+    // Gives `ws` the seat that `reconnectToken` belongs to. A phone that changes network comes
+    // back before the server notices its old socket died, so `takeOver` also claims a seat that
+    // still looks connected.
+    maybeRestorePlayer(ws, roomId, reconnectToken, identity, takeOver) {
         const normalizedToken = this.normalizeReconnectToken(reconnectToken);
-        if (!normalizedToken) {
+        const game = this.games.get(roomId);
+        const player = normalizedToken && game
+            ? game.players.find(candidate => candidate.reconnectToken === normalizedToken)
+            : null;
+        if (!player || (!player.isDisconnected && !takeOver)) {
             return false;
         }
 
-        const pending = this.pendingReconnectByToken.get(normalizedToken);
-        if (!pending) {
-            return false;
-        }
-
-        if (pending.expiresAt <= Date.now()) {
-            this.clearPendingReconnectToken(normalizedToken);
-            return false;
-        }
-
-        if (pending.roomId !== roomId) {
-            return false;
-        }
-
-        if (pending.authType === 'account') {
+        if (player.authType === 'account') {
             const incomingUsername = String(identity.accountUsername || '').toLowerCase();
-            if (identity.authType !== 'account' || incomingUsername !== pending.accountUsername) {
+            const seatUsername = String(player.accountUsername || '').toLowerCase();
+            if (identity.authType !== 'account' || incomingUsername !== seatUsername) {
                 return false;
             }
         }
 
-        const game = this.games.get(roomId);
-        if (!game) {
-            this.clearPendingReconnectToken(normalizedToken);
-            return false;
-        }
-
-        const player = game.findPlayerById(pending.playerId);
-        if (!player || !player.isDisconnected) {
-            this.clearPendingReconnectToken(normalizedToken);
-            return false;
-        }
-
         this.clearPendingReconnectToken(normalizedToken);
+        const replacedSocket = player.ws;
+        if (replacedSocket) {
+            // Unmap first so its close event cannot put the seat back on hold.
+            this.clientToRoom.delete(replacedSocket);
+            replacedSocket.close(SEAT_TAKEN_OVER_CLOSE_CODE, 'Seat opened elsewhere');
+        }
+
         player.ws = ws;
         player.isDisconnected = false;
         player.disconnectedAt = null;
-        player.reconnectToken = normalizedToken;
 
         this.clientToRoom.set(ws, roomId);
+        this.botController.onStateChanged(game); // so the reply below has the right time left
         game.addLog(`${player.name} reconnected.`);
         this.appendMatchAction(game, 'reconnect', player, {
             roomId
@@ -198,7 +195,7 @@ class GameManager {
             playerId: player.id,
             authType: player.authType,
             reconnectToken: normalizedToken,
-            reconnectGraceMs: this.reconnectGraceMs,
+            reconnectGraceMs: this.getSeatHoldMs(game),
             recovered: true
         });
 
@@ -254,32 +251,46 @@ class GameManager {
         this.broadcastState(game);
     }
 
-    holdSeatForReconnect(game, player, roomId) {
-        const token = this.ensureReconnectToken(player);
-        this.clearPendingReconnectToken(token);
+    getSeatHoldMs(game) {
+        return this.reconnectGraceMs
+            ?? (game.round.phase === 'bidding' ? GAME_SEAT_HOLD_MS : LOBBY_SEAT_HOLD_MS);
+    }
 
+    holdSeatForReconnect(game, player, roomId) {
         player.ws = null;
         player.isDisconnected = true;
         player.disconnectedAt = Date.now();
+        const holdMs = this.armSeatHold(game, player, roomId);
 
+        game.addLog(`${player.name} disconnected. Holding seat for ${Math.ceil(holdMs / 1000)}s.`);
+        this.appendMatchAction(game, 'disconnect', player, {
+            roomId,
+            graceMs: holdMs
+        });
+    }
+
+    // Also called when a game starts or ends, because the hold length depends on that.
+    armSeatHold(game, player, roomId) {
+        const token = this.ensureReconnectToken(player);
+        this.clearPendingReconnectToken(token);
+
+        const holdMs = this.getSeatHoldMs(game);
         const timeoutHandle = setTimeout(() => {
             this.expireDisconnectedPlayer(token);
-        }, this.reconnectGraceMs);
+        }, Math.max(0, player.disconnectedAt + holdMs - Date.now()));
 
         this.pendingReconnectByToken.set(token, {
             roomId,
             playerId: player.id,
-            authType: player.authType || 'guest',
-            accountUsername: String(player.accountUsername || '').toLowerCase(),
-            expiresAt: Date.now() + this.reconnectGraceMs,
             timeoutHandle
         });
+        return holdMs;
+    }
 
-        game.addLog(`${player.name} disconnected. Holding seat for ${Math.ceil(this.reconnectGraceMs / 1000)}s.`);
-        this.appendMatchAction(game, 'disconnect', player, {
-            roomId,
-            graceMs: this.reconnectGraceMs
-        });
+    rearmSeatHolds(game) {
+        for (const player of game.players.filter(candidate => candidate.isDisconnected)) {
+            this.armSeatHold(game, player, game.roomId);
+        }
     }
 
     persistTelemetry(task) {
@@ -486,7 +497,9 @@ class GameManager {
         return {
             ...state,
             turnTimerEnabled: Boolean(uiSettings.turnTimerEnabled),
-            turnTimerChangedByName: uiSettings.turnTimerChangedByName || ''
+            turnTimerChangedByName: uiSettings.turnTimerChangedByName || '',
+            turnTimerMs: this.botController.turnTimerMs,
+            turnRemainingMs: this.botController.turnRemainingMs(game)
         };
     }
 
@@ -556,7 +569,7 @@ class GameManager {
             playerId: player.id,
             authType: player.authType,
             reconnectToken,
-            reconnectGraceMs: this.reconnectGraceMs
+            reconnectGraceMs: this.getSeatHoldMs(game)
         });
         this.send(ws, {
             type: 'chat_history',
@@ -678,11 +691,12 @@ class GameManager {
     }
 
     broadcastState(game) {
+        // First, so the payload carries the turn timer this change started.
+        this.botController.onStateChanged(game);
+
         for (const player of game.players) {
             this.send(player.ws, this.buildStateForClient(game, player));
         }
-
-        this.botController.onStateChanged(game);
     }
 
     getRoomChatHistory(roomId) {
@@ -816,12 +830,21 @@ class GameManager {
         }
 
         const identity = identityResult.identity;
-        const game = this.getOrCreateGame(roomId);
-        const reconnectToken = this.normalizeReconnectToken(incoming.reconnectToken);
+        // resume: automatic reconnect, which must never seat the player anywhere else.
+        // takeOver: the player pressed Rejoin, so a lost seat falls through to a normal join.
+        const resume = incoming.resume === true;
+        const takeOver = resume || incoming.takeOver === true;
 
-        if (reconnectToken && this.maybeRestoreDisconnectedPlayer(ws, roomId, reconnectToken, identity)) {
+        if (this.maybeRestorePlayer(ws, roomId, incoming.reconnectToken, identity, takeOver)) {
             return;
         }
+
+        if (resume) {
+            this.send(ws, { type: 'error', code: 'resume_failed', message: 'Your seat is no longer available.' });
+            return;
+        }
+
+        const game = this.getOrCreateGame(roomId);
 
         const player = {
             id: crypto.randomUUID(),
@@ -859,7 +882,7 @@ class GameManager {
             playerId: player.id,
             authType: player.authType,
             reconnectToken: playerReconnectToken,
-            reconnectGraceMs: this.reconnectGraceMs
+            reconnectGraceMs: this.getSeatHoldMs(game)
         });
 
         this.send(ws, {
@@ -1071,6 +1094,7 @@ class GameManager {
             return;
         }
 
+        this.rearmSeatHolds(context.game);
         this.appendMatchAction(context.game, 'start_game', context.player, {
             roundNumber: context.game.round.roundNumber
         });
@@ -1113,9 +1137,8 @@ class GameManager {
             this.finalizeMatchIfNeeded(context.game, 'end_game');
         }
 
-        this.clearPendingReconnectTokensForRoom(context.game.roomId);
-
         context.game.resetToWaiting(context.player);
+        this.rearmSeatHolds(context.game);
 
         this.roomUiSettings.set(context.game.roomId, {
             turnTimerEnabled: false,

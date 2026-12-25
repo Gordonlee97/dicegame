@@ -21,9 +21,11 @@ Browser-based Perudo (Liar's Dice) for 2–6 players. Node.js/WebSocket backend,
 | `game/RuleValidator.js` | Bid validation logic |
 | `game/RoundState.js` | Per-round state model |
 | `game/BotStrategy.js` | Computer-player decision logic (bid/dudo/calza) |
-| `game/BotController.js` | Server-side scheduler that drives computer players |
+| `game/BotController.js` | Server-side scheduler for every turn the computer plays: computer players, turns that ran out of time, disconnected players |
 | `client/invite.js` | Invite-link helpers (ES module): room code in URL, share/copy, saved name |
+| `client/reconnect.js` | Retry schedule for dropped connections (ES module) |
 | `game/Bid.js` | Bid value object (quantity/face/playerId) |
+| `tests/turnTimeouts.test.js` | Unit tests for turn timeouts and disconnected players' turns |
 | `tests/perudoGame.test.js` | Unit tests for game logic |
 | `tests/gameManager.test.js` | Unit tests for room/player management |
 | `tests/websocket.integration.test.js` | Integration tests over live WebSocket |
@@ -40,7 +42,8 @@ Browser-based Perudo (Liar's Dice) for 2–6 players. Node.js/WebSocket backend,
 | Type | Description |
 |---|---|
 | `create_room` | Create a new room and join it as host |
-| `join` | Join a room (with optional reconnect token or account JWT) |
+| `join` | Join a room (with optional reconnect token or account JWT). `takeOver`: also claim a seat that still looks connected. `resume`: automatic reconnect; same, but replies `resume_failed` instead of joining as a new player |
+| `ping` | Client liveness check, answered with `pong` |
 | `start_game` | Start the game from the waiting room |
 | `bid` | Place a bid |
 | `dudo` | Challenge the current bid |
@@ -48,7 +51,7 @@ Browser-based Perudo (Liar's Dice) for 2–6 players. Node.js/WebSocket backend,
 | `chat_message` | Send a chat message to the room |
 | `join_game` | Spectator explicitly joins as a player |
 | `end_game` | End the current game, reset room to waiting state |
-| `set_turn_timer` | Configure the per-turn timer |
+| `set_turn_timer` | Switch the 30 s turn timer on or off (`TURN_TIMER_MS`). The server enforces it: at zero the computer plays the turn. State messages carry `turnRemainingMs`, `null` when no timer is running |
 | `rematch` | Start a new game in a fresh room with the same players |
 | `add_bot` | Add a computer player (waiting room, before the game starts, max 6 seats) |
 | `remove_bot` | Remove a computer player (`playerId`; same restrictions as `add_bot`) |
@@ -63,9 +66,10 @@ Browser-based Perudo (Liar's Dice) for 2–6 players. Node.js/WebSocket backend,
   - `node --check server.js`
   - `node --check script.js` (requires Node >= 22.7 because `script.js` is an ES module; otherwise `node --input-type=module --check < script.js`)
   - `node --check client/invite.js`
+  - `node --check client/reconnect.js`
   - `node --check game/PerudoGame.js`
   - `node --check game/GameManager.js`
-  - `npm test` → expect **83 passing, 0 failing**
+  - `npm test` → expect **112 passing, 0 failing**
 - **Restart backend** after any change to `server.js` or `game/*`, then verify: `Invoke-WebRequest http://localhost:8080/health`
 - **Preserve reveal sequencing** — Dudo/Calza next-round visuals are deferred until the reveal modal closes. Do not break this pattern.
 - **Preserve reconnect/spectator logic** — reconnect tokens, grace window, and spectator-to-player promotion must remain intact.
