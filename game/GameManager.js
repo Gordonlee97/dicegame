@@ -183,6 +183,7 @@ class GameManager {
         player.disconnectedAt = null;
 
         this.clientToRoom.set(ws, roomId);
+        this.botController.onStateChanged(game); // so the reply below has the right time left
         game.addLog(`${player.name} reconnected.`);
         this.appendMatchAction(game, 'reconnect', player, {
             roomId
@@ -256,29 +257,40 @@ class GameManager {
     }
 
     holdSeatForReconnect(game, player, roomId) {
-        const holdMs = this.getSeatHoldMs(game);
-        const token = this.ensureReconnectToken(player);
-        this.clearPendingReconnectToken(token);
-
         player.ws = null;
         player.isDisconnected = true;
         player.disconnectedAt = Date.now();
-
-        const timeoutHandle = setTimeout(() => {
-            this.expireDisconnectedPlayer(token);
-        }, holdMs);
-
-        this.pendingReconnectByToken.set(token, {
-            roomId,
-            playerId: player.id,
-            timeoutHandle
-        });
+        const holdMs = this.armSeatHold(game, player, roomId);
 
         game.addLog(`${player.name} disconnected. Holding seat for ${Math.ceil(holdMs / 1000)}s.`);
         this.appendMatchAction(game, 'disconnect', player, {
             roomId,
             graceMs: holdMs
         });
+    }
+
+    // Also called when a game starts or ends, because the hold length depends on that.
+    armSeatHold(game, player, roomId) {
+        const token = this.ensureReconnectToken(player);
+        this.clearPendingReconnectToken(token);
+
+        const holdMs = this.getSeatHoldMs(game);
+        const timeoutHandle = setTimeout(() => {
+            this.expireDisconnectedPlayer(token);
+        }, Math.max(0, player.disconnectedAt + holdMs - Date.now()));
+
+        this.pendingReconnectByToken.set(token, {
+            roomId,
+            playerId: player.id,
+            timeoutHandle
+        });
+        return holdMs;
+    }
+
+    rearmSeatHolds(game) {
+        for (const player of game.players.filter(candidate => candidate.isDisconnected)) {
+            this.armSeatHold(game, player, game.roomId);
+        }
     }
 
     persistTelemetry(task) {
@@ -1082,6 +1094,7 @@ class GameManager {
             return;
         }
 
+        this.rearmSeatHolds(context.game);
         this.appendMatchAction(context.game, 'start_game', context.player, {
             roundNumber: context.game.round.roundNumber
         });
@@ -1125,6 +1138,7 @@ class GameManager {
         }
 
         context.game.resetToWaiting(context.player);
+        this.rearmSeatHolds(context.game);
 
         this.roomUiSettings.set(context.game.roomId, {
             turnTimerEnabled: false,

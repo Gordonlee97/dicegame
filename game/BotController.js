@@ -183,7 +183,12 @@ class BotController {
     evaluate(game, entry) {
         const player = this.playerOnTurn(game, entry);
         if (!player) {
-            this.clearAction(entry);
+            this.clearTimer(entry);
+            if (this.isCurrentTurn(entry.turn, game)) {
+                entry.turn.pausedAt ??= Date.now(); // nobody is connected
+            } else {
+                entry.turn = null;
+            }
             return;
         }
 
@@ -197,8 +202,11 @@ class BotController {
                 startedAt: Date.now(),
                 moveDueAt: null,
                 timerDueAt: null,
-                retryAt: null
+                retryAt: null,
+                pausedAt: null
             };
+        } else if (entry.turn.pausedAt !== null) {
+            this.resumeTurn(entry.turn);
         }
 
         const dueAt = this.getDueAt(game, entry.turn, player);
@@ -213,6 +221,16 @@ class BotController {
             entry.actionTimer = setTimeout(() => this.fire(game.roomId, turn), Math.max(0, dueAt - Date.now()));
             entry.actionTimer.unref?.();
         }
+    }
+
+    // The turn timer keeps the time that was left; the computer's own delay starts over.
+    resumeTurn(turn) {
+        if (turn.timerDueAt !== null) {
+            turn.timerDueAt += Date.now() - turn.pausedAt;
+        }
+        turn.startedAt = Date.now();
+        turn.moveDueAt = null;
+        turn.pausedAt = null;
     }
 
     // When the computer should play this turn, or null if it should not.

@@ -206,3 +206,57 @@ test('a seat is held for 5 minutes during a game and 1 minute in the lobby', t =
     assert.equal(player('Bob'), undefined);
     assert.equal(game.players.length, 1);
 });
+
+test('a pause with nobody connected keeps the time that was left', t => {
+    const { drop, rejoin, tick, turn, lastState } = setup(t, { timer: true });
+    drop('Bob');
+    drop('Cat');
+    tick(25000);
+    drop('Ann');
+    tick(20000);
+    rejoin('Ann');
+    assert.equal(lastState('Ann').turnRemainingMs, TURN_MS - 25000);
+
+    tick(4999);
+    assert.equal(turn(), 'Ann');
+    tick(1);
+    assert.notEqual(turn(), 'Ann');
+});
+
+test('the seat hold follows the game when it starts or ends', t => {
+    const { manager, sockets, player, drop, tick } = setup(t);
+    drop('Cat');
+    tick(30000);
+    manager.handleEndGame(sockets.Ann);
+    tick(29999);
+    assert.ok(player('Cat'));
+    tick(1);
+    assert.equal(player('Cat'), undefined);
+
+    drop('Bob');
+    tick(30000);
+    manager.handleAddBot(sockets.Ann);
+    manager.handleStartGame(sockets.Ann);
+    tick(4 * 60000);
+    assert.ok(player('Bob'));
+    tick(30000);
+    assert.equal(player('Bob'), undefined);
+});
+
+test('the reconnect reply already carries the right time left', t => {
+    const { manager, drop, rejoin, tick } = setup(t, { timer: true });
+    const replies = [];
+    const send = manager.send;
+    manager.send = (ws, payload) => {
+        if (payload.type === 'joined') {
+            replies.push(payload.turnRemainingMs);
+        }
+        send(ws, payload);
+    };
+    tick(2000);
+    drop('Ann');
+    tick(6000);
+    rejoin('Ann');
+
+    assert.deepEqual(replies, [TURN_MS - 8000]);
+});
