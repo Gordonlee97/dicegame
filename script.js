@@ -2825,6 +2825,7 @@ function showReconnecting() {
     gameStatusText.classList.remove('my-turn');
     setStatus('Connection lost. Reconnecting…');
     updateActionAvailability();
+    closeConfirmModal(); // its action needs a live socket
     showEventToast('Connection lost – reconnecting…', 'dudo', { holdMs: 3500, exitMs: 700 });
 }
 

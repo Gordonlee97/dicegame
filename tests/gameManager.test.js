@@ -681,5 +681,42 @@ test('ending the game keeps the removal timer of a disconnected player', t => {
     manager.handleEndGame(ann.ws);
     t.mock.timers.tick(1000);
 
-    assert.deepEqual(manager.games.get('r1').players.map(player => player.name), ['Ann']);
+    const game = manager.games.get('r1');
+    assert.deepEqual(game.players.map(player => player.name), ['Ann']);
+    assert.equal(game.round.phase, 'waiting');
+});
+
+test('leaving the lobby before the first round does not hand the last player a win', () => {
+    const sent = [];
+    const manager = createManager(sent);
+    const ann = joinWithToken(manager, sent, 'Ann', 'r1');
+    const bob = joinWithToken(manager, sent, 'Bob', 'r1');
+
+    manager.handleLeave(bob.ws);
+    const game = manager.games.get('r1');
+    assert.equal(game.round.phase, 'waiting');
+
+    manager.handleAddBot(ann.ws);
+    manager.handleRemoveBot(ann.ws, { playerId: game.players.find(player => player.isBot)?.id });
+    assert.equal(game.players.length, 1);
+    assert.equal(game.round.phase, 'waiting');
+});
+
+test('reveal ids stay unique in a room after the game is reset', () => {
+    const sent = [];
+    const manager = createManager(sent);
+    const ann = joinWithToken(manager, sent, 'Ann', 'r1');
+    joinWithToken(manager, sent, 'Bob', 'r1');
+    const game = manager.games.get('r1');
+    const playOneReveal = () => {
+        manager.handleStartGame(ann.ws);
+        manager.handleBid(game.getCurrentTurnPlayer().ws, { quantity: 1, face: 2 });
+        manager.handleDudo(game.getCurrentTurnPlayer().ws);
+        return game.round.lastResolution.eventId;
+    };
+
+    const first = playOneReveal();
+    manager.handleEndGame(ann.ws);
+
+    assert.notEqual(playOneReveal(), first);
 });
