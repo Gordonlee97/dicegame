@@ -137,7 +137,6 @@ class PerudoGame {
 
     resetToWaiting(player = null) {
         this.round = new RoundState();
-        this.resolutionEventId = 0;
 
         for (const roomPlayer of this.players) {
             roomPlayer.diceCount = roomPlayer.isSpectator ? 0 : this.startingDicePerPlayer;
@@ -248,7 +247,8 @@ class PerudoGame {
             return;
         }
 
-        if (wasGameOver) {
+        // Nobody wins a game that has not started.
+        if (wasGameOver || this.round.roundNumber === 0) {
             return;
         }
 
