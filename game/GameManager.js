@@ -59,6 +59,9 @@ function createShortRoomCode(length = 4) {
     return code;
 }
 
+// The client must not auto-reconnect on this code, or two tabs would keep kicking each other.
+const SEAT_TAKEN_OVER_CLOSE_CODE = 4001;
+
 class GameManager {
     constructor(options) {
         this.games = new Map();
@@ -141,50 +144,38 @@ class GameManager {
         }
     }
 
-    maybeRestoreDisconnectedPlayer(ws, roomId, reconnectToken, identity) {
+    // Gives `ws` the seat that `reconnectToken` belongs to. A phone that changes network comes
+    // back before the server notices its old socket died, so `takeOver` also claims a seat that
+    // still looks connected.
+    maybeRestorePlayer(ws, roomId, reconnectToken, identity, takeOver) {
         const normalizedToken = this.normalizeReconnectToken(reconnectToken);
-        if (!normalizedToken) {
+        const game = this.games.get(roomId);
+        const player = normalizedToken && game
+            ? game.players.find(candidate => candidate.reconnectToken === normalizedToken)
+            : null;
+        if (!player || (!player.isDisconnected && !takeOver)) {
             return false;
         }
 
-        const pending = this.pendingReconnectByToken.get(normalizedToken);
-        if (!pending) {
-            return false;
-        }
-
-        if (pending.expiresAt <= Date.now()) {
-            this.clearPendingReconnectToken(normalizedToken);
-            return false;
-        }
-
-        if (pending.roomId !== roomId) {
-            return false;
-        }
-
-        if (pending.authType === 'account') {
+        if (player.authType === 'account') {
             const incomingUsername = String(identity.accountUsername || '').toLowerCase();
-            if (identity.authType !== 'account' || incomingUsername !== pending.accountUsername) {
+            const seatUsername = String(player.accountUsername || '').toLowerCase();
+            if (identity.authType !== 'account' || incomingUsername !== seatUsername) {
                 return false;
             }
         }
 
-        const game = this.games.get(roomId);
-        if (!game) {
-            this.clearPendingReconnectToken(normalizedToken);
-            return false;
-        }
-
-        const player = game.findPlayerById(pending.playerId);
-        if (!player || !player.isDisconnected) {
-            this.clearPendingReconnectToken(normalizedToken);
-            return false;
-        }
-
         this.clearPendingReconnectToken(normalizedToken);
+        const replacedSocket = player.ws;
+        if (replacedSocket) {
+            // Unmap first so its close event cannot put the seat back on hold.
+            this.clientToRoom.delete(replacedSocket);
+            replacedSocket.close(SEAT_TAKEN_OVER_CLOSE_CODE, 'Seat opened elsewhere');
+        }
+
         player.ws = ws;
         player.isDisconnected = false;
         player.disconnectedAt = null;
-        player.reconnectToken = normalizedToken;
 
         this.clientToRoom.set(ws, roomId);
         game.addLog(`${player.name} reconnected.`);
@@ -269,9 +260,6 @@ class GameManager {
         this.pendingReconnectByToken.set(token, {
             roomId,
             playerId: player.id,
-            authType: player.authType || 'guest',
-            accountUsername: String(player.accountUsername || '').toLowerCase(),
-            expiresAt: Date.now() + this.reconnectGraceMs,
             timeoutHandle
         });
 
@@ -816,12 +804,21 @@ class GameManager {
         }
 
         const identity = identityResult.identity;
-        const game = this.getOrCreateGame(roomId);
-        const reconnectToken = this.normalizeReconnectToken(incoming.reconnectToken);
+        // resume: automatic reconnect, which must never seat the player anywhere else.
+        // takeOver: the player pressed Rejoin, so a lost seat falls through to a normal join.
+        const resume = incoming.resume === true;
+        const takeOver = resume || incoming.takeOver === true;
 
-        if (reconnectToken && this.maybeRestoreDisconnectedPlayer(ws, roomId, reconnectToken, identity)) {
+        if (this.maybeRestorePlayer(ws, roomId, incoming.reconnectToken, identity, takeOver)) {
             return;
         }
+
+        if (resume) {
+            this.send(ws, { type: 'error', code: 'resume_failed', message: 'Your seat is no longer available.' });
+            return;
+        }
+
+        const game = this.getOrCreateGame(roomId);
 
         const player = {
             id: crypto.randomUUID(),
@@ -1112,8 +1109,6 @@ class GameManager {
         if (context.game.round.phase === 'game_over') {
             this.finalizeMatchIfNeeded(context.game, 'end_game');
         }
-
-        this.clearPendingReconnectTokensForRoom(context.game.roomId);
 
         context.game.resetToWaiting(context.player);
 

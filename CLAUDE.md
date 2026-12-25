@@ -23,6 +23,7 @@ Browser-based Perudo (Liar's Dice) for 2–6 players. Node.js/WebSocket backend,
 | `game/BotStrategy.js` | Computer-player decision logic (bid/dudo/calza) |
 | `game/BotController.js` | Server-side scheduler that drives computer players |
 | `client/invite.js` | Invite-link helpers (ES module): room code in URL, share/copy, saved name |
+| `client/reconnect.js` | Retry schedule for dropped connections (ES module) |
 | `game/Bid.js` | Bid value object (quantity/face/playerId) |
 | `tests/perudoGame.test.js` | Unit tests for game logic |
 | `tests/gameManager.test.js` | Unit tests for room/player management |
@@ -40,7 +41,8 @@ Browser-based Perudo (Liar's Dice) for 2–6 players. Node.js/WebSocket backend,
 | Type | Description |
 |---|---|
 | `create_room` | Create a new room and join it as host |
-| `join` | Join a room (with optional reconnect token or account JWT) |
+| `join` | Join a room (with optional reconnect token or account JWT). `takeOver`: also claim a seat that still looks connected. `resume`: automatic reconnect; same, but replies `resume_failed` instead of joining as a new player |
+| `ping` | Client liveness check, answered with `pong` |
 | `start_game` | Start the game from the waiting room |
 | `bid` | Place a bid |
 | `dudo` | Challenge the current bid |
@@ -63,9 +65,10 @@ Browser-based Perudo (Liar's Dice) for 2–6 players. Node.js/WebSocket backend,
   - `node --check server.js`
   - `node --check script.js` (requires Node >= 22.7 because `script.js` is an ES module; otherwise `node --input-type=module --check < script.js`)
   - `node --check client/invite.js`
+  - `node --check client/reconnect.js`
   - `node --check game/PerudoGame.js`
   - `node --check game/GameManager.js`
-  - `npm test` → expect **83 passing, 0 failing**
+  - `npm test` → expect **95 passing, 0 failing**
 - **Restart backend** after any change to `server.js` or `game/*`, then verify: `Invoke-WebRequest http://localhost:8080/health`
 - **Preserve reveal sequencing** — Dudo/Calza next-round visuals are deferred until the reveal modal closes. Do not break this pattern.
 - **Preserve reconnect/spectator logic** — reconnect tokens, grace window, and spectator-to-player promotion must remain intact.

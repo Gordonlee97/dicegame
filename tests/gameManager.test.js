@@ -608,3 +608,78 @@ test('bot names come from the fixed list and are unique within a room', () => {
     assert.ok(names.every(name => allowed.includes(name)));
     assert.equal(new Set(names).size, 5);
 });
+
+function joinWithToken(manager, sent, name, roomId, extra = {}) {
+    const ws = { closedWith: null, close(code) { this.closedWith = code; } };
+    manager.join(ws, { type: 'join', name, roomId, ...extra });
+    const joined = sent.find(entry => entry.ws === ws && entry.payload.type === 'joined');
+    return { ws, joined: joined && joined.payload };
+}
+
+test('resume takes over a seat whose old socket still looks open', () => {
+    const sent = [];
+    const manager = createManager(sent);
+    const old = joinWithToken(manager, sent, 'Ann', 'r1');
+    joinWithToken(manager, sent, 'Bob', 'r1');
+
+    const next = joinWithToken(manager, sent, 'Ann', 'r1', { resume: true, reconnectToken: old.joined.reconnectToken });
+
+    assert.equal(next.joined.playerId, old.joined.playerId);
+    assert.equal(next.joined.recovered, true);
+    assert.equal(old.ws.closedWith, 4001);
+
+    manager.removeBySocket(old.ws);
+    const game = manager.games.get('r1');
+    assert.equal(game.players.length, 2);
+    assert.equal(Boolean(game.findPlayerById(old.joined.playerId).isDisconnected), false);
+    assert.equal(manager.pendingReconnectByToken.size, 0);
+});
+
+test('a plain join with a token does not take over a connected seat', () => {
+    const sent = [];
+    const manager = createManager(sent);
+    const first = joinWithToken(manager, sent, 'Ann', 'r1');
+
+    const second = joinWithToken(manager, sent, 'Bob', 'r1', { reconnectToken: first.joined.reconnectToken });
+
+    assert.notEqual(second.joined.playerId, first.joined.playerId);
+    assert.equal(first.ws.closedWith, null);
+});
+
+test('resume cannot take an account seat without that account', () => {
+    const sent = [];
+    const manager = createManager(sent);
+    const ann = joinWithToken(manager, sent, 'Ann', 'r1');
+    Object.assign(manager.games.get('r1').players[0], { authType: 'account', accountUsername: 'ann' });
+
+    const thief = joinWithToken(manager, sent, 'Ann', 'r1', { resume: true, reconnectToken: ann.joined.reconnectToken });
+
+    assert.equal(thief.joined, undefined);
+    assert.equal(ann.ws.closedWith, null);
+});
+
+test('failed resume returns a coded error and creates no room', () => {
+    const sent = [];
+    const manager = createManager(sent);
+
+    const { ws, joined } = joinWithToken(manager, sent, 'Ann', 'gone', { resume: true, reconnectToken: 'stale' });
+
+    assert.equal(joined, undefined);
+    assert.equal(sent.find(entry => entry.ws === ws).payload.code, 'resume_failed');
+    assert.equal(manager.games.has('gone'), false);
+});
+
+test('ending the game keeps the removal timer of a disconnected player', t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const sent = [];
+    const manager = createManager(sent, { reconnectGraceMs: 1000 });
+    const ann = joinWithToken(manager, sent, 'Ann', 'r1');
+    const bob = joinWithToken(manager, sent, 'Bob', 'r1');
+    manager.handleStartGame(ann.ws);
+    manager.removeBySocket(bob.ws);
+
+    manager.handleEndGame(ann.ws);
+    t.mock.timers.tick(1000);
+
+    assert.deepEqual(manager.games.get('r1').players.map(player => player.name), ['Ann']);
+});

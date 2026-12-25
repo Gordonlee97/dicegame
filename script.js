@@ -1,4 +1,5 @@
 import { sanitizeRoomCode, readInviteCode, setRoomInUrl, clearRoomFromUrl, entryModeFor, loadSavedName, saveName, shareInvite, buildInviteUrl } from './client/invite.js';
+import { createReconnector } from './client/reconnect.js';
 
 const diceContainer = document.getElementById('dice-container');
 const bidButton = document.getElementById('bid-button');
@@ -161,6 +162,8 @@ const maxActionLogEntries = 120;
 const maxChatMessages = 150;
 const turnTimerDurationMs = 30000;
 const turnTimerTickMs = 120;
+const seatTakenOverCloseCode = 4001; // sent by the server when this seat is opened elsewhere
+const connectionProbeMs = 4000;
 const reconnectTokenStorageKeyPrefix = 'perudo.reconnect.';
 const profanityTerms = [
     'ass',
@@ -841,8 +844,8 @@ function setAuthMode(nextMode) {
 
 // Entry screen state. currentRoom is the room this tab was last seated in (updated on
 // every 'joined', including rematch transfers) so a dropped connection can offer
-// "Rejoin game CODE" with the stored reconnect token. leaving marks a deliberate leave.
-const entryState = { currentRoom: '', leaving: false };
+// "Rejoin game CODE" with the stored reconnect token.
+const entryState = { currentRoom: '' };
 let entryView = null;
 
 function refreshEntryView(reason) {
@@ -2667,17 +2670,34 @@ async function connectToMatch(intent = 'auto') {
 
     setStatus('Connecting...');
 
+    openMatchSocket(isCreate
+        ? { type: 'create_room', name: joinName, authToken }
+        : {
+            type: 'join',
+            name: joinName,
+            roomId,
+            authToken,
+            reconnectToken,
+            takeOver: Boolean(entryView) && entryView.mode === 'rejoin'
+        });
+}
+
+// Opens a socket and sends the message that seats this player: create_room, join, or a
+// join with resume set when an established session is being restored.
+function openMatchSocket(joinMessage) {
+    const { authToken } = joinMessage;
     const socket = new WebSocket(getWsUrl());
     state.socket = socket;
 
     socket.addEventListener('open', () => {
-        const message = isCreate
-            ? { type: 'create_room', name: joinName, authToken }
-            : { type: 'join', name: joinName, roomId, authToken, reconnectToken };
-        socket.send(JSON.stringify(message));
+        socket.send(JSON.stringify(joinMessage));
     });
 
     socket.addEventListener('message', event => {
+        if (state.socket !== socket) {
+            return;
+        }
+        clearTimeout(connectionProbeTimer);
         let payload;
         try {
             payload = JSON.parse(event.data);
@@ -2687,11 +2707,13 @@ async function connectToMatch(intent = 'auto') {
         }
 
         if (payload.type === 'joined') {
+            const resumed = reconnector.active;
+            reconnector.stop();
             state.isConnected = true;
             state.playerId = payload.playerId;
             state.roomId = payload.roomId;
             state.authToken = authToken;
-            state.reconnectToken = payload.reconnectToken || reconnectToken || null;
+            state.reconnectToken = payload.reconnectToken || joinMessage.reconnectToken || null;
             if (state.reconnectToken && state.roomId) {
                 storeReconnectToken(state.roomId, state.reconnectToken);
             }
@@ -2699,10 +2721,14 @@ async function connectToMatch(intent = 'auto') {
                 entryState.currentRoom = state.roomId;
                 setRoomInUrl(state.roomId);
             }
-            if (!isAccountMode) {
-                saveName(joinName);
-            }
             state.rematchRequested = false;
+            if (resumed) {
+                restoreSession(payload);
+                return;
+            }
+            if (!authToken) {
+                saveName(joinMessage.name);
+            }
             state.chatMessages = [];
             state.chatUnreadCount = 0;
             setChatOpen(false);
@@ -2734,6 +2760,10 @@ async function connectToMatch(intent = 'auto') {
         }
 
         if (payload.type === 'error') {
+            if (reconnector.active) {
+                abandonReconnect(payload);
+                return;
+            }
             if (state.rematchRequested) {
                 state.rematchRequested = false;
                 rematchButton.disabled = false;
@@ -2744,91 +2774,200 @@ async function connectToMatch(intent = 'auto') {
         }
     });
 
-    socket.addEventListener('close', () => {
-        // A socket replaced by a newer connectToMatch() must not reset the new session.
+    socket.addEventListener('close', event => {
+        // A socket replaced by a newer one must not reset the new session.
         if (state.socket !== socket) {
             return;
         }
-        const leftDeliberately = entryState.leaving;
-        entryState.leaving = false;
-        if (state.isConnected && !leftDeliberately) {
-            showEventToast('Connection lost – attempting to reconnect…', 'dudo', { holdMs: 3500, exitMs: 700 });
+        if (event.code === seatTakenOverCloseCode) {
+            endSession('disconnected', 'This seat was opened in another tab or device.');
+            return;
         }
-        state.isConnected = false;
-        state.phase = 'waiting';
-        state.players = [];
-        state.currentTurnPlayerId = null;
-        state.playerId = null;
-        state.roomId = null;
-        state.authToken = null;
-        state.reconnectToken = null;
-        state.lastBid = null;
-        state.yourDice = [];
-        state.actionLog = [];
-        state.lastResolution = null;
-        state.winnerPlayerId = null;
-        state.selectedBidQuantity = null;
-        state.selectedBidFace = null;
-        state.lastSeenResolutionKey = null;
-        state.lastSeenWinnerPlayerId = null;
-        state.pendingVictoryWinner = null;
-        state.pendingRoundToastMessage = null;
-        state.pendingYourTurnToast = false;
-        state.deferDiceRollUntilResolutionClose = false;
-        state.pendingYourDice = null;
-        state.rematchRequested = false;
-        state.turnTimerKey = '';
-        state.turnTimerStartedAt = 0;
-        state.turnTimerHasAlerted = false;
-        state.chatMessages = [];
-        state.chatUnreadCount = 0;
-        state.chatOpen = false;
-        state.previousDiceKey = '';
-        state.previousBidKey = '';
-        state.playerColorByKey = {};
-        state.socket = null;
-
-        updateWaitingStartNotice();
-
-        renderPlayers();
-        renderDice();
-        renderLastBid();
-        renderActionLog();
-        renderResolution();
-        updateActionAvailability();
-        renderLobbyCode();
-        setChatOpen(false);
-        renderChatUnreadBadge();
-        renderChatMessages();
-        updateChatVisibility();
-
-        setJoinState(true);
-        setLeaveState(false);
-        showJoinScreen();
-        if (leftDeliberately) {
-            entryState.currentRoom = '';
-            clearRoomFromUrl();
-            refreshEntryView('left');
-            setStatus('You left the table.');
-        } else {
-            refreshEntryView('disconnected');
-            setStatus(entryView.mode === 'rejoin'
-                ? 'Disconnected. Rejoin to take your seat back.'
-                : 'Disconnected. Join again.');
+        if (state.isConnected || reconnector.active) {
+            loseConnection();
+            return;
         }
-        closeResolutionModal();
-        closeVictoryModal();
-        closeConfirmModal();
+        endSession('disconnected');
     });
 
     socket.addEventListener('error', () => {
+        if (state.socket !== socket || state.isConnected || reconnector.active) {
+            return;
+        }
         setStatus('Connection failed.');
         setJoinState(true);
     });
 }
 
+// Dropped-connection handling: the table stays on screen, with every action disabled,
+// while the reconnector retries. Only giving up goes back to the join screen.
+let connectionProbeTimer = null;
+const reconnector = createReconnector({
+    connect: resumeMatch,
+    giveUp: () => endSession('disconnected')
+});
+
+// Detaches the current socket so its late events are ignored.
+function dropSocket() {
+    const socket = state.socket;
+    state.socket = null;
+    clearTimeout(connectionProbeTimer);
+    if (socket) {
+        socket.close();
+    }
+}
+
+function showReconnecting() {
+    if (!state.isConnected) {
+        return;
+    }
+    state.isConnected = false;
+    gameStatusText.classList.remove('my-turn');
+    setStatus('Connection lost. Reconnecting…');
+    updateActionAvailability();
+    showEventToast('Connection lost – reconnecting…', 'dudo', { holdMs: 3500, exitMs: 700 });
+}
+
+function loseConnection() {
+    dropSocket();
+    showReconnecting();
+    reconnector.lost();
+}
+
+function resumeMatch() {
+    dropSocket();
+    const self = state.players.find(player => player.id === state.playerId);
+    openMatchSocket({
+        type: 'join',
+        resume: true,
+        name: self ? self.name : loadSavedName(),
+        roomId: state.roomId,
+        authToken: state.authToken,
+        reconnectToken: state.reconnectToken
+    });
+}
+
+function restoreSession(payload) {
+    rematchButton.disabled = false;
+    rematchStatus.textContent = '';
+    const revealAlreadyClosed = resolutionModal.classList.contains('hidden')
+        && getResolutionKey(payload.lastResolution, payload.roundNumber) === state.lastSeenResolutionKey;
+    applyStateUpdate(payload);
+    // A reveal closed while offline was never reported, and computer players wait for it.
+    if (revealAlreadyClosed && payload.lastResolution) {
+        state.socket.send(JSON.stringify({ type: 'reveal_done', eventId: payload.lastResolution.eventId }));
+    }
+    showEventToast('Reconnected', 'round', { holdMs: 1500, exitMs: 560 });
+}
+
+function abandonReconnect(error) {
+    if (error.code !== 'resume_failed') {
+        endSession('disconnected', error.message);
+        return;
+    }
+    // The seat is gone, so offer a plain join instead of "Rejoin".
+    clearStoredReconnectToken(state.roomId);
+    entryState.currentRoom = '';
+    endSession('disconnected', 'Your seat is no longer available. You can join the game again.');
+}
+
+// Phones suspend the page without closing the socket, and browsers do not expose protocol
+// pings, so on wake-up ask the server for a sign of life.
+function checkConnection() {
+    if (document.visibilityState === 'hidden') {
+        return;
+    }
+    if (reconnector.active) {
+        reconnector.retryNow();
+        return;
+    }
+    if (!state.isConnected || !state.socket) {
+        return;
+    }
+    if (state.socket.readyState !== WebSocket.OPEN) {
+        loseConnection();
+        return;
+    }
+    state.socket.send(JSON.stringify({ type: 'ping' }));
+    clearTimeout(connectionProbeTimer);
+    connectionProbeTimer = setTimeout(loseConnection, connectionProbeMs);
+}
+
+// Resets everything about the current match and returns to the join screen.
+function endSession(reason, message = '') {
+    reconnector.stop();
+    dropSocket();
+    state.isConnected = false;
+    state.phase = 'waiting';
+    state.players = [];
+    state.currentTurnPlayerId = null;
+    state.playerId = null;
+    state.roomId = null;
+    state.authToken = null;
+    state.reconnectToken = null;
+    state.lastBid = null;
+    state.yourDice = [];
+    state.actionLog = [];
+    state.lastResolution = null;
+    state.winnerPlayerId = null;
+    state.selectedBidQuantity = null;
+    state.selectedBidFace = null;
+    state.lastSeenResolutionKey = null;
+    state.lastSeenWinnerPlayerId = null;
+    state.pendingVictoryWinner = null;
+    state.pendingRoundToastMessage = null;
+    state.pendingYourTurnToast = false;
+    state.deferDiceRollUntilResolutionClose = false;
+    state.pendingYourDice = null;
+    state.rematchRequested = false;
+    state.turnTimerKey = '';
+    state.turnTimerStartedAt = 0;
+    state.turnTimerHasAlerted = false;
+    state.chatMessages = [];
+    state.chatUnreadCount = 0;
+    state.chatOpen = false;
+    state.previousDiceKey = '';
+    state.previousBidKey = '';
+    state.playerColorByKey = {};
+
+    updateWaitingStartNotice();
+
+    renderPlayers();
+    renderDice();
+    renderLastBid();
+    renderActionLog();
+    renderResolution();
+    updateActionAvailability();
+    renderLobbyCode();
+    setChatOpen(false);
+    renderChatUnreadBadge();
+    renderChatMessages();
+    updateChatVisibility();
+
+    setJoinState(true);
+    setLeaveState(false);
+    showJoinScreen();
+    if (reason === 'left') {
+        entryState.currentRoom = '';
+        clearRoomFromUrl();
+    }
+    refreshEntryView(reason);
+    if (message) {
+        setStatus(message);
+    } else if (reason === 'left') {
+        setStatus('You left the table.');
+    } else {
+        setStatus(entryView.mode === 'rejoin'
+            ? 'Disconnected. Rejoin to take your seat back.'
+            : 'Disconnected. Join again.');
+    }
+    closeResolutionModal();
+    closeVictoryModal();
+    closeConfirmModal();
+}
+
 function leaveMatch() {
-    if (!state.socket) {
+    if (!state.socket && !reconnector.active) {
         showJoinScreen();
         setJoinState(true);
         setLeaveState(false);
@@ -2838,11 +2977,11 @@ function leaveMatch() {
 
     openConfirmModal('Leave this table? You can rejoin from the lobby screen.', () => {
         clearStoredReconnectToken(state.roomId);
-        entryState.leaving = true;
+        // Offline, the leave cannot be sent; the server frees the seat when the hold expires.
         if (state.socket && state.socket.readyState === WebSocket.OPEN) {
             state.socket.send(JSON.stringify({ type: 'leave' }));
         }
-        state.socket.close();
+        endSession('left');
     });
 }
 
@@ -3167,6 +3306,8 @@ if (playToggleButton) {
 
 window.addEventListener('load', maybeHideLoadingScreen);
 window.addEventListener('resize', scheduleDesktopSidebarHeightSync);
+window.addEventListener('online', checkConnection);
+document.addEventListener('visibilitychange', checkConnection);
 setInterval(updatePlayerTurnTimer, turnTimerTickMs);
 
 setShowAdvanced(advancedToggle.checked);
